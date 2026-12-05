@@ -52,6 +52,7 @@ public:
     struct AccessibilityRef {
         ByteString ref;
         i64 node_id { 0 };
+        Vector<i64> ancestor_node_ids;
         ByteString role;
         ByteString name;
         ByteString value;
@@ -80,6 +81,13 @@ public:
         i64 grabbed_at_ms { 0 };
     };
 
+    struct PendingJsEval {
+        u64 id { 0 };
+        String script;
+        Function<void(DebuggerValue const&)> on_result;
+        Function<void(StringView)> on_error;
+    };
+
     struct Tab {
         u64 id { 0 };
         HeadlessWebView* view { nullptr };
@@ -92,8 +100,9 @@ public:
         Vector<Function<void(URL::URL const&)>> pending_load_waiters;
         Vector<Function<void(EncodedAccessibilityTree const&)>> pending_a11y_tree_callbacks;
         Vector<Function<void(String)>> pending_dom_html_callbacks;
-        Vector<Function<void(DebuggerValue const&)>> pending_js_eval_callbacks;
-        Function<void(StringView)> on_eval_error;
+        Vector<PendingJsEval> js_eval_queue;
+        bool js_eval_in_flight { false };
+        u64 next_js_eval_id { 1 };
     };
 
     // Keeps the terminal for drawing, and sends what this process and every helper it starts would print there to a
@@ -137,7 +146,8 @@ public:
 
     void request_accessibility_tree_for_tab(u64 tab_id, Function<void(EncodedAccessibilityTree const&)>);
     void request_dom_node_html_for_tab(u64 tab_id, Web::UniqueNodeID node_id, bool inner, Function<void(String)>);
-    void evaluate_js_for_tab(u64 tab_id, String const& script, Function<void(DebuggerValue const&)> on_result, Function<void(StringView)> on_error);
+    u64 evaluate_js_for_tab(u64 tab_id, String const& script, Function<void(DebuggerValue const&)> on_result, Function<void(StringView)> on_error);
+    void cancel_js_eval_for_tab(u64 tab_id, u64 eval_id);
     void wait_for_load_for_tab(u64 tab_id, Function<void(URL::URL const&)>);
 
 private:
@@ -168,6 +178,7 @@ private:
 
     static PaneGeometry query_pane_geometry();
     void configure_tab_callbacks(u64 tab_id, HeadlessWebView& view);
+    void pump_js_eval_queue(u64 tab_id);
 
     // ^ViewImplementation
     virtual void did_accept_presented_backing_store(i32 bitmap_id, Gfx::IntRect damage_rect) override;

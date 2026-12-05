@@ -365,9 +365,12 @@ void TerminalWebView::configure_tab_callbacks(u64 tab_id, HeadlessWebView& view)
         bool is_console_error = output.output.has<ConsoleError>();
         tab->console_entries.append(move(entry));
 
-        if (is_console_error && tab->on_eval_error) {
-            auto callback = move(tab->on_eval_error);
-            callback(error_text);
+        if (is_console_error && tab->js_eval_in_flight && !tab->js_eval_queue.is_empty()) {
+            auto req = tab->js_eval_queue.take_first();
+            tab->js_eval_in_flight = false;
+            if (req.on_error)
+                req.on_error(error_text);
+            pump_js_eval_queue(tab_id);
         }
     };
 
@@ -402,11 +405,13 @@ void TerminalWebView::configure_tab_callbacks(u64 tab_id, HeadlessWebView& view)
 
     view.on_received_js_console_result = [this, tab_id](DebuggerValue result) {
         auto* tab = find_tab(tab_id);
-        if (!tab || tab->pending_js_eval_callbacks.is_empty())
+        if (!tab || !tab->js_eval_in_flight || tab->js_eval_queue.is_empty())
             return;
-        auto cb = tab->pending_js_eval_callbacks.take_first();
-        if (cb)
-            cb(result);
+        auto req = tab->js_eval_queue.take_first();
+        tab->js_eval_in_flight = false;
+        if (req.on_result)
+            req.on_result(result);
+        pump_js_eval_queue(tab_id);
     };
 
     view.on_new_web_view = [this](Web::HTML::ActivateTab, Web::HTML::WebViewHints, CanonicalTraversable& traversable) -> String {
@@ -653,14 +658,47 @@ void TerminalWebView::request_dom_node_html_for_tab(u64 tab_id, Web::UniqueNodeI
         tab->view->get_dom_node_outer_html(node_id);
 }
 
-void TerminalWebView::evaluate_js_for_tab(u64 tab_id, String const& script, Function<void(DebuggerValue const&)> on_result, Function<void(StringView)> on_error)
+u64 TerminalWebView::evaluate_js_for_tab(u64 tab_id, String const& script, Function<void(DebuggerValue const&)> on_result, Function<void(StringView)> on_error)
 {
     auto* tab = find_tab(tab_id);
     if (!tab || !tab->view)
+        return 0;
+    u64 eval_id = tab->next_js_eval_id++;
+    tab->js_eval_queue.append(PendingJsEval {
+        .id = eval_id,
+        .script = script,
+        .on_result = move(on_result),
+        .on_error = move(on_error),
+    });
+    pump_js_eval_queue(tab_id);
+    return eval_id;
+}
+
+void TerminalWebView::cancel_js_eval_for_tab(u64 tab_id, u64 eval_id)
+{
+    auto* tab = find_tab(tab_id);
+    if (!tab || eval_id == 0)
         return;
-    tab->pending_js_eval_callbacks.append(move(on_result));
-    tab->on_eval_error = move(on_error);
-    tab->view->js_console_input(script);
+    for (size_t i = 0; i < tab->js_eval_queue.size(); ++i) {
+        if (tab->js_eval_queue[i].id != eval_id)
+            continue;
+        bool was_in_flight = (i == 0 && tab->js_eval_in_flight);
+        tab->js_eval_queue.remove(i);
+        if (was_in_flight) {
+            tab->js_eval_in_flight = false;
+            pump_js_eval_queue(tab_id);
+        }
+        return;
+    }
+}
+
+void TerminalWebView::pump_js_eval_queue(u64 tab_id)
+{
+    auto* tab = find_tab(tab_id);
+    if (!tab || !tab->view || tab->js_eval_in_flight || tab->js_eval_queue.is_empty())
+        return;
+    tab->js_eval_in_flight = true;
+    tab->view->js_console_input(tab->js_eval_queue.first().script);
 }
 
 void TerminalWebView::wait_for_load_for_tab(u64 tab_id, Function<void(URL::URL const&)> callback)

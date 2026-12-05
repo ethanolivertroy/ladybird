@@ -528,6 +528,25 @@ static TerminalWebView::AccessibilityRef const* find_ref(TerminalWebView::Tab co
     return nullptr;
 }
 
+bool TerminalAgentServer::is_native_text_control_outer_html(StringView outer_html)
+{
+    auto trimmed = outer_html.trim_whitespace();
+    if (!trimmed.starts_with('<'))
+        return false;
+    auto rest = trimmed.substring_view(1);
+    auto matches_tag = [&](StringView tag) {
+        if (rest.length() < tag.length())
+            return false;
+        if (!rest.substring_view(0, tag.length()).equals_ignoring_ascii_case(tag))
+            return false;
+        if (rest.length() == tag.length())
+            return true;
+        char next = rest[tag.length()];
+        return next == '>' || next == '/' || is_ascii_space(next);
+    };
+    return matches_tag("input"sv) || matches_tag("textarea"sv);
+}
+
 TerminalAgentServer::AccessibilitySnapshotResult TerminalAgentServer::build_accessibility_snapshot(ReadonlySpan<AccessibilityNodeData> nodes, bool interactive_only, Optional<int> max_depth)
 {
     AccessibilitySnapshotResult result;
@@ -548,6 +567,7 @@ TerminalAgentServer::AccessibilitySnapshotResult TerminalAgentServer::build_acce
 
     StringBuilder tree;
     size_t next_ref_number = 1;
+    Vector<i64> ancestor_stack;
 
     Function<void(size_t, int)> visit = [&](size_t idx, int depth) {
         if (max_depth.has_value() && depth > *max_depth)
@@ -587,6 +607,7 @@ TerminalAgentServer::AccessibilitySnapshotResult TerminalAgentServer::build_acce
                 TerminalWebView::AccessibilityRef ref_entry;
                 ref_entry.ref = ref_label;
                 ref_entry.node_id = node.id;
+                ref_entry.ancestor_node_ids = ancestor_stack;
                 ref_entry.role = role_lower;
                 ref_entry.name = node.name.to_byte_string();
                 ref_entry.value = node.details->value.to_byte_string();
@@ -642,10 +663,14 @@ TerminalAgentServer::AccessibilitySnapshotResult TerminalAgentServer::build_acce
             child_depth = depth + 1;
         }
 
+        if (node.id > 0)
+            ancestor_stack.append(node.id);
         for (auto child_id : node.child_ids) {
             if (auto child_idx = id_to_index.get(child_id); child_idx.has_value())
                 visit(*child_idx, child_depth);
         }
+        if (node.id > 0)
+            ancestor_stack.take_last();
     };
 
     for (auto root_idx : root_indices)
@@ -785,8 +810,19 @@ void TerminalAgentServer::accept_client(NonnullOwnPtr<Core::LocalSocket> socket)
         .id = client_id,
         .socket = move(socket),
         .read_buffer = {},
+        .write_buffer = {},
+        .write_offset = 0,
+        .write_notifier = nullptr,
         .closed = false,
     });
+
+    if (auto fd = conn->socket->fd(); fd.has_value()) {
+        conn->write_notifier = Core::Notifier::construct(*fd, Core::Notifier::Type::Write);
+        conn->write_notifier->set_enabled(false);
+        conn->write_notifier->on_activation = [this, client_id] {
+            flush_client_writes(client_id);
+        };
+    }
 
     conn->socket->on_ready_to_read = [this, client_id] {
         handle_client_readable(client_id);
@@ -809,6 +845,11 @@ void TerminalAgentServer::disconnect_client(u64 client_id)
     for (size_t i = 0; i < m_clients.size(); ++i) {
         if (m_clients[i]->id == client_id) {
             m_clients[i]->closed = true;
+            if (m_clients[i]->write_notifier) {
+                m_clients[i]->write_notifier->set_enabled(false);
+                m_clients[i]->write_notifier->on_activation = nullptr;
+                m_clients[i]->write_notifier->close();
+            }
             m_clients[i]->socket->on_ready_to_read = nullptr;
             m_clients[i]->socket->close();
             m_clients.remove(i);
@@ -884,14 +925,68 @@ void TerminalAgentServer::handle_client_readable(u64 client_id)
     }
 }
 
+void TerminalAgentServer::flush_client_writes(u64 client_id)
+{
+    auto* client = find_client(client_id);
+    if (!client)
+        return;
+
+    while (client->write_offset < client->write_buffer.size()) {
+        auto remaining = client->write_buffer.bytes().slice(client->write_offset);
+        auto write_res = client->socket->write_some(remaining);
+        if (write_res.is_error()) {
+            int code = write_res.error().code();
+            if (code == EINTR)
+                continue;
+            if (code == EAGAIN || code == EWOULDBLOCK) {
+                if (client->write_notifier) {
+                    client->write_notifier->set_enabled(true);
+                    return;
+                }
+                disconnect_client(client_id);
+                return;
+            }
+            disconnect_client(client_id);
+            return;
+        }
+        size_t written = write_res.value();
+        if (written == 0) {
+            if (client->write_notifier) {
+                client->write_notifier->set_enabled(true);
+                return;
+            }
+            disconnect_client(client_id);
+            return;
+        }
+        client->write_offset += written;
+    }
+
+    client->write_buffer.clear();
+    client->write_offset = 0;
+    if (client->write_notifier)
+        client->write_notifier->set_enabled(false);
+}
+
 void TerminalAgentServer::send_raw_response(u64 client_id, JsonObject const& response)
 {
     auto* client = find_client(client_id);
     if (!client)
         return;
     auto line = ByteString::formatted("{}\n", response.serialized());
-    if (client->socket->write_until_depleted(line.bytes()).is_error())
+    if (client->write_offset > 0 && client->write_offset >= 64 * KiB) {
+        auto remaining = ByteBuffer::copy(client->write_buffer.bytes().slice(client->write_offset));
+        if (remaining.is_error()) {
+            disconnect_client(client_id);
+            return;
+        }
+        client->write_buffer = remaining.release_value();
+        client->write_offset = 0;
+    }
+    if (client->write_buffer.try_append(line.bytes()).is_error()) {
         disconnect_client(client_id);
+        return;
+    }
+    flush_client_writes(client_id);
 }
 
 void TerminalAgentServer::send_ok(u64 client_id, JsonValue const& request_id, JsonValue result)
@@ -1072,6 +1167,7 @@ void TerminalAgentServer::handle_request(u64 client_id, JsonObject const& reques
 namespace {
 struct AsyncGuard : public RefCounted<AsyncGuard> {
     bool answered { false };
+    u64 eval_id { 0 };
     RefPtr<Core::Timer> timer;
 };
 }
@@ -1178,14 +1274,13 @@ void TerminalAgentServer::handle_eval(u64 client_id, JsonValue request_id, JsonO
     guard->timer = Core::Timer::create_single_shot(default_async_timeout, [this, guard, client_id, request_id, tab_id]() {
         if (exchange(guard->answered, true))
             return;
-        if (auto* t = m_view.find_tab(tab_id))
-            t->on_eval_error = nullptr;
+        m_view.cancel_js_eval_for_tab(tab_id, guard->eval_id);
         send_error(client_id, request_id, "Timed out waiting for JavaScript evaluation"sv);
     });
     m_active_timers.append(guard->timer);
     guard->timer->start();
 
-    m_view.evaluate_js_for_tab(
+    guard->eval_id = m_view.evaluate_js_for_tab(
         tab_id,
         *script_opt,
         [this, guard, client_id, request_id, tab_id](DebuggerValue const& value) {
@@ -1193,8 +1288,6 @@ void TerminalAgentServer::handle_eval(u64 client_id, JsonValue request_id, JsonO
                 return;
             if (guard->timer)
                 guard->timer->stop();
-            if (auto* t = m_view.find_tab(tab_id))
-                t->on_eval_error = nullptr;
 
             JsonObject res;
             res.set("tab_id"sv, tab_id);
@@ -1203,14 +1296,11 @@ void TerminalAgentServer::handle_eval(u64 client_id, JsonValue request_id, JsonO
             res.set("display"sv, json_string(debugger_value_display(value)));
             send_ok(client_id, request_id, JsonValue { move(res) });
         },
-        [this, guard, client_id, request_id, tab_id](StringView error_message) {
+        [this, guard, client_id, request_id](StringView error_message) {
             if (exchange(guard->answered, true))
                 return;
             if (guard->timer)
                 guard->timer->stop();
-            // Pop the corresponding unused js_eval callback since an uncaught exception skips handle_result.
-            if (auto* t = m_view.find_tab(tab_id); t && !t->pending_js_eval_callbacks.is_empty())
-                (void)t->pending_js_eval_callbacks.take_first();
             send_error(client_id, request_id, error_message);
         });
 }
@@ -1328,43 +1418,80 @@ void TerminalAgentServer::handle_fill(u64 client_id, JsonValue request_id, JsonO
 
     bool clear = params.get_bool("clear"sv).value_or(true);
     bool submit = params.get_bool("submit"sv).value_or(false);
+    u64 tab_id = tab->id;
+    i64 node_id = ref->node_id;
+    ByteString ref_label = ref->ref;
+    String text_value = *text_opt;
 
-    tab->view->perform_accessibility_action(ref->node_id, "scroll_into_view"_string);
-    tab->view->perform_accessibility_action(ref->node_id, "focus"_string);
+    auto finish_fill = [this](u64 client_id, JsonValue const& request_id, u64 tab_id, i64 node_id, ByteString const& ref_label, String const& text_value, bool clear, bool submit, bool use_native_text_action) {
+        auto* current_tab = m_view.find_tab(tab_id);
+        if (!current_tab || !current_tab->view) {
+            send_error(client_id, request_id, "Tab was closed"sv);
+            return;
+        }
 
-    bool is_form_text_control = (ref->role == "textbox"sv || ref->role == "searchbox"sv || ref->role == "combobox"sv || ref->role == "spinbutton"sv);
-    if (is_form_text_control) {
-        if (clear) {
-            if (text_opt->is_empty())
-                tab->view->perform_accessibility_text_action(ref->node_id, "delete_text"_string, 0, NumericLimits<i32>::max(), String {});
-            else
-                tab->view->perform_accessibility_text_action(ref->node_id, "insert_text"_string, 0, NumericLimits<i32>::max(), *text_opt);
-        } else if (!text_opt->is_empty()) {
-            tab->view->perform_accessibility_text_action(ref->node_id, "insert_text"_string, NumericLimits<i32>::max(), NumericLimits<i32>::max(), *text_opt);
+        current_tab->view->perform_accessibility_action(node_id, "scroll_into_view"_string);
+        current_tab->view->perform_accessibility_action(node_id, "focus"_string);
+
+        if (use_native_text_action) {
+            if (clear) {
+                if (text_value.is_empty())
+                    current_tab->view->perform_accessibility_text_action(node_id, "delete_text"_string, 0, NumericLimits<i32>::max(), String {});
+                else
+                    current_tab->view->perform_accessibility_text_action(node_id, "insert_text"_string, 0, NumericLimits<i32>::max(), text_value);
+            } else if (!text_value.is_empty()) {
+                current_tab->view->perform_accessibility_text_action(node_id, "insert_text"_string, NumericLimits<i32>::max(), NumericLimits<i32>::max(), text_value);
+            }
+        } else {
+            // Fallback for contenteditable elements (including ARIA role="textbox" editors) that are not HTMLInputElement/HTMLTextAreaElement.
+            if (clear) {
+                if (auto select_all = parse_key_spec("Control+a"sv); select_all.has_value())
+                    dispatch_key_press(*current_tab->view, *select_all);
+                if (auto bs = parse_key_spec("Backspace"sv); bs.has_value())
+                    dispatch_key_press(*current_tab->view, *bs);
+            }
+            if (!text_value.is_empty())
+                current_tab->view->commit_text_from_input_method(Utf16String::from_utf8(text_value.bytes_as_string_view()));
         }
-    } else {
-        // Fallback for contenteditable elements that are not HTMLInputElement/HTMLTextAreaElement.
-        if (clear) {
-            if (auto select_all = parse_key_spec("Control+a"sv); select_all.has_value())
-                dispatch_key_press(*tab->view, *select_all);
-            if (auto bs = parse_key_spec("Backspace"sv); bs.has_value())
-                dispatch_key_press(*tab->view, *bs);
+
+        if (submit) {
+            if (auto enter = parse_key_spec("Enter"sv); enter.has_value())
+                dispatch_key_press(*current_tab->view, *enter);
         }
-        if (!text_opt->is_empty())
-            tab->view->commit_text_from_input_method(Utf16String::from_utf8(text_opt->bytes_as_string_view()));
+
+        JsonObject res;
+        res.set("tab_id"sv, tab_id);
+        res.set("ref"sv, json_string(ref_label));
+        res.set("node_id"sv, node_id);
+        res.set("filled"sv, true);
+        send_ok(client_id, request_id, JsonValue { move(res) });
+    };
+
+    bool may_be_native_text_control = (ref->role == "textbox"sv || ref->role == "searchbox"sv || ref->role == "combobox"sv || ref->role == "spinbutton"sv);
+    if (!may_be_native_text_control) {
+        finish_fill(client_id, request_id, tab_id, node_id, ref_label, text_value, clear, submit, false);
+        return;
     }
 
-    if (submit) {
-        if (auto enter = parse_key_spec("Enter"sv); enter.has_value())
-            dispatch_key_press(*tab->view, *enter);
-    }
+    // Verify whether the element is an actual HTMLInputElement / HTMLTextAreaElement rather than an ARIA role="textbox"
+    // contenteditable host, since WebContent's insert_text/delete_text only acts on native form text controls.
+    auto guard = make_ref_counted<AsyncGuard>();
+    guard->timer = Core::Timer::create_single_shot(default_async_timeout, [guard, client_id, request_id, tab_id, node_id, ref_label, text_value, clear, submit, finish_fill]() {
+        if (exchange(guard->answered, true))
+            return;
+        finish_fill(client_id, request_id, tab_id, node_id, ref_label, text_value, clear, submit, false);
+    });
+    m_active_timers.append(guard->timer);
+    guard->timer->start();
 
-    JsonObject res;
-    res.set("tab_id"sv, tab->id);
-    res.set("ref"sv, json_string(ref->ref));
-    res.set("node_id"sv, ref->node_id);
-    res.set("filled"sv, true);
-    send_ok(client_id, request_id, JsonValue { move(res) });
+    m_view.request_dom_node_html_for_tab(tab_id, Web::UniqueNodeID(node_id), false, [guard, client_id, request_id = move(request_id), tab_id, node_id, ref_label = move(ref_label), text_value = move(text_value), clear, submit, finish_fill](String outer_html) {
+        if (exchange(guard->answered, true))
+            return;
+        if (guard->timer)
+            guard->timer->stop();
+        bool is_native = is_native_text_control_outer_html(outer_html.bytes_as_string_view());
+        finish_fill(client_id, request_id, tab_id, node_id, ref_label, text_value, clear, submit, is_native);
+    });
 }
 
 void TerminalAgentServer::handle_type(u64 client_id, JsonValue request_id, JsonObject const& params)
@@ -1512,7 +1639,9 @@ void TerminalAgentServer::handle_select(u64 client_id, JsonValue request_id, Jso
     } else if (value_opt.has_value() && !value_opt->is_empty()) {
         bool matched = false;
         for (auto const& candidate : tab->accessibility_refs) {
-            if (candidate.role == "option"sv && (candidate.name == value_opt->bytes_as_string_view() || candidate.value == value_opt->bytes_as_string_view())) {
+            if (candidate.role == "option"sv
+                && candidate.ancestor_node_ids.contains_slow(target_node_id)
+                && (candidate.name == value_opt->bytes_as_string_view() || candidate.value == value_opt->bytes_as_string_view())) {
                 tab->view->perform_accessibility_text_action(candidate.node_id, "set_selected"_string, 1, 0, String {});
                 target_node_id = candidate.node_id;
                 matched = true;
@@ -1520,8 +1649,8 @@ void TerminalAgentServer::handle_select(u64 client_id, JsonValue request_id, Jso
             }
         }
         if (!matched) {
-            tab->view->perform_accessibility_action(target_node_id, "focus"_string);
-            tab->view->perform_accessibility_text_action(target_node_id, "set_selected"_string, 1, 0, String {});
+            send_error(client_id, request_id, ByteString::formatted("Option '{}' not found under ref '{}'", *value_opt, ref->ref));
+            return;
         }
     } else {
         tab->view->perform_accessibility_text_action(target_node_id, "set_selected"_string, 1, 0, String {});
@@ -1635,14 +1764,13 @@ void TerminalAgentServer::handle_html(u64 client_id, JsonValue request_id, JsonO
     guard->timer = Core::Timer::create_single_shot(default_async_timeout, [this, guard, client_id, request_id, tab_id]() {
         if (exchange(guard->answered, true))
             return;
-        if (auto* t = m_view.find_tab(tab_id))
-            t->on_eval_error = nullptr;
+        m_view.cancel_js_eval_for_tab(tab_id, guard->eval_id);
         send_error(client_id, request_id, "Timed out waiting for page HTML"sv);
     });
     m_active_timers.append(guard->timer);
     guard->timer->start();
 
-    m_view.evaluate_js_for_tab(
+    guard->eval_id = m_view.evaluate_js_for_tab(
         tab_id,
         script,
         [this, guard, client_id, request_id, tab_id](DebuggerValue const& value) {
@@ -1650,21 +1778,17 @@ void TerminalAgentServer::handle_html(u64 client_id, JsonValue request_id, JsonO
                 return;
             if (guard->timer)
                 guard->timer->stop();
-            if (auto* t = m_view.find_tab(tab_id))
-                t->on_eval_error = nullptr;
 
             JsonObject res;
             res.set("tab_id"sv, tab_id);
             res.set("html"sv, json_string(value.text.to_byte_string()));
             send_ok(client_id, request_id, JsonValue { move(res) });
         },
-        [this, guard, client_id, request_id, tab_id](StringView err) {
+        [this, guard, client_id, request_id](StringView err) {
             if (exchange(guard->answered, true))
                 return;
             if (guard->timer)
                 guard->timer->stop();
-            if (auto* t = m_view.find_tab(tab_id); t && !t->pending_js_eval_callbacks.is_empty())
-                (void)t->pending_js_eval_callbacks.take_first();
             send_error(client_id, request_id, err);
         });
 }
@@ -1721,14 +1845,13 @@ void TerminalAgentServer::handle_text(u64 client_id, JsonValue request_id, JsonO
     guard->timer = Core::Timer::create_single_shot(default_async_timeout, [this, guard, client_id, request_id, tab_id]() {
         if (exchange(guard->answered, true))
             return;
-        if (auto* t = m_view.find_tab(tab_id))
-            t->on_eval_error = nullptr;
+        m_view.cancel_js_eval_for_tab(tab_id, guard->eval_id);
         send_error(client_id, request_id, "Timed out waiting for page text"sv);
     });
     m_active_timers.append(guard->timer);
     guard->timer->start();
 
-    m_view.evaluate_js_for_tab(
+    guard->eval_id = m_view.evaluate_js_for_tab(
         tab_id,
         script,
         [this, guard, client_id, request_id, tab_id](DebuggerValue const& value) {
@@ -1736,21 +1859,17 @@ void TerminalAgentServer::handle_text(u64 client_id, JsonValue request_id, JsonO
                 return;
             if (guard->timer)
                 guard->timer->stop();
-            if (auto* t = m_view.find_tab(tab_id))
-                t->on_eval_error = nullptr;
 
             JsonObject res;
             res.set("tab_id"sv, tab_id);
             res.set("text"sv, json_string(value.text.to_byte_string()));
             send_ok(client_id, request_id, JsonValue { move(res) });
         },
-        [this, guard, client_id, request_id, tab_id](StringView err) {
+        [this, guard, client_id, request_id](StringView err) {
             if (exchange(guard->answered, true))
                 return;
             if (guard->timer)
                 guard->timer->stop();
-            if (auto* t = m_view.find_tab(tab_id); t && !t->pending_js_eval_callbacks.is_empty())
-                (void)t->pending_js_eval_callbacks.take_first();
             send_error(client_id, request_id, err);
         });
 }

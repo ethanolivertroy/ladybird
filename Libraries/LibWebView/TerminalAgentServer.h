@@ -14,6 +14,7 @@
 #include <AK/RefPtr.h>
 #include <AK/Vector.h>
 #include <LibCore/LocalServer.h>
+#include <LibCore/Notifier.h>
 #include <LibCore/Socket.h>
 #include <LibCore/Timer.h>
 #include <LibWebView/Forward.h>
@@ -38,6 +39,7 @@ public:
     };
 
     static AccessibilitySnapshotResult build_accessibility_snapshot(ReadonlySpan<AccessibilityNodeData> nodes, bool interactive_only = false, Optional<int> max_depth = {});
+    static bool is_native_text_control_outer_html(StringView outer_html);
 
     static ErrorOr<NonnullOwnPtr<TerminalAgentServer>> create(TerminalWebView&, Optional<ByteString> socket_path = {});
     ~TerminalAgentServer();
@@ -55,6 +57,9 @@ private:
         u64 id { 0 };
         NonnullOwnPtr<Core::LocalSocket> socket;
         ByteBuffer read_buffer;
+        ByteBuffer write_buffer;
+        size_t write_offset { 0 };
+        RefPtr<Core::Notifier> write_notifier;
         bool closed { false };
     };
 
@@ -63,6 +68,7 @@ private:
     ErrorOr<void> start();
     void accept_client(NonnullOwnPtr<Core::LocalSocket>);
     void handle_client_readable(u64 client_id);
+    void flush_client_writes(u64 client_id);
     void disconnect_client(u64 client_id);
     ClientConnection* find_client(u64 client_id);
 
