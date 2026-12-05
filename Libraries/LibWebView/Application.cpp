@@ -340,6 +340,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     Optional<int> window_width;
     Optional<int> window_height;
     Optional<double> device_pixel_ratio;
+    Optional<StringView> terminal_control_socket;
     Optional<u32> screenshot_delay;
     Optional<StringView> screenshot_path;
     bool new_window = false;
@@ -433,6 +434,7 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
     args_parser.add_option(window_width, "Set viewport width in pixels (default: 800) (currently only supported for headless mode)", "window-width", 0, "pixels");
     args_parser.add_option(window_height, "Set viewport height in pixels (default: 600) (currently only supported for headless mode)", "window-height", 0, "pixels");
     args_parser.add_option(device_pixel_ratio, "Set the device pixel ratio (default: 1) (only supported for headless terminal mode)", "device-pixel-ratio", 0, "ratio");
+    args_parser.add_option(terminal_control_socket, "Path to the Unix domain control socket for agent automation (only supported for headless terminal mode)", "control-socket", 0, "path");
     args_parser.add_option(certificates, "Path to a certificate file", "certificate", 'C', "certificate");
     args_parser.add_option(Core::ArgsParser::Option {
         .argument_mode = Core::ArgsParser::OptionArgumentMode::Required,
@@ -644,6 +646,8 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         m_browser_options.window_height = *window_height;
     if (device_pixel_ratio.has_value())
         m_browser_options.device_pixel_ratio = *device_pixel_ratio;
+    if (terminal_control_socket.has_value())
+        m_browser_options.terminal_control_socket = *terminal_control_socket;
 
 #if !defined(AK_OS_WINDOWS)
     if (headless_mode == HeadlessMode::Terminal)
@@ -2655,32 +2659,44 @@ ErrorOr<int> Application::execute()
         auto theme = TRY(Gfx::load_system_theme(theme_path.string()));
 
 #if !defined(AK_OS_WINDOWS)
-        if (*m_browser_options.headless_mode == HeadlessMode::Terminal)
-            view = TRY(TerminalWebView::create(move(theme), m_browser_options.device_pixel_ratio));
-        else
+        if (*m_browser_options.headless_mode == HeadlessMode::Terminal) {
+            auto terminal_view = TRY(TerminalWebView::create(move(theme), m_browser_options.device_pixel_ratio, m_browser_options.terminal_control_socket));
+            if (!m_browser_options.webdriver_browser_endpoint.has_value()) {
+                if (m_browser_options.urls.is_empty()) {
+                    load_page_and_exit_on_close(*m_event_loop, *terminal_view, URL::about_blank());
+                } else {
+                    load_page_and_exit_on_close(*m_event_loop, *terminal_view, m_browser_options.urls.first());
+                    for (size_t i = 1; i < m_browser_options.urls.size(); ++i)
+                        terminal_view->open_tab(m_browser_options.urls[i], false);
+                }
+            }
+            view = move(terminal_view);
+        } else
 #endif
+        {
             view = HeadlessWebView::create(move(theme), { m_browser_options.window_width, m_browser_options.window_height });
 
-        if (!m_browser_options.webdriver_browser_endpoint.has_value()) {
-            if (m_browser_options.urls.size() != 1)
-                return Error::from_string_literal("Headless mode currently only supports exactly one URL");
+            if (!m_browser_options.webdriver_browser_endpoint.has_value()) {
+                if (m_browser_options.urls.size() != 1)
+                    return Error::from_string_literal("Headless mode currently only supports exactly one URL");
 
-            switch (*m_browser_options.headless_mode) {
-            case HeadlessMode::Screenshot:
-                screenshot_timer = load_page_for_screenshot_and_exit(*m_event_loop, *view, m_browser_options.urls.first(), m_browser_options.screenshot_delay);
-                break;
-            case HeadlessMode::LayoutTree:
-                load_page_for_info_and_exit(*m_event_loop, *view, m_browser_options.urls.first(), WebView::PageInfoType::LayoutTree);
-                break;
-            case HeadlessMode::Text:
-                load_page_for_info_and_exit(*m_event_loop, *view, m_browser_options.urls.first(), WebView::PageInfoType::Text);
-                break;
-            case HeadlessMode::Manual:
-            case HeadlessMode::Terminal:
-                load_page_and_exit_on_close(*m_event_loop, *view, m_browser_options.urls.first());
-                break;
-            case HeadlessMode::Test:
-                VERIFY_NOT_REACHED();
+                switch (*m_browser_options.headless_mode) {
+                case HeadlessMode::Screenshot:
+                    screenshot_timer = load_page_for_screenshot_and_exit(*m_event_loop, *view, m_browser_options.urls.first(), m_browser_options.screenshot_delay);
+                    break;
+                case HeadlessMode::LayoutTree:
+                    load_page_for_info_and_exit(*m_event_loop, *view, m_browser_options.urls.first(), WebView::PageInfoType::LayoutTree);
+                    break;
+                case HeadlessMode::Text:
+                    load_page_for_info_and_exit(*m_event_loop, *view, m_browser_options.urls.first(), WebView::PageInfoType::Text);
+                    break;
+                case HeadlessMode::Manual:
+                    load_page_and_exit_on_close(*m_event_loop, *view, m_browser_options.urls.first());
+                    break;
+                case HeadlessMode::Terminal:
+                case HeadlessMode::Test:
+                    VERIFY_NOT_REACHED();
+                }
             }
         }
     }

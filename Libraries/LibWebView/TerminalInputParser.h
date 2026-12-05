@@ -81,7 +81,17 @@ struct TerminalPixelSizeReport {
     Gfx::IntSize size {};
 };
 
-using TerminalInput = Variant<TerminalMouseReport, TerminalKeyReport, TerminalPaste, TerminalFocusChange, TerminalCommand, TerminalGraphicsReply, TerminalKeyboardProtocolFlags, TerminalPixelSizeReport>;
+struct TerminalInBandSizeReport {
+    int rows { 0 };
+    int columns { 0 };
+    Gfx::IntSize pixel_size {};
+};
+
+struct TerminalColorScheme {
+    bool is_dark { false };
+};
+
+using TerminalInput = Variant<TerminalMouseReport, TerminalKeyReport, TerminalPaste, TerminalFocusChange, TerminalCommand, TerminalGraphicsReply, TerminalKeyboardProtocolFlags, TerminalPixelSizeReport, TerminalInBandSizeReport, TerminalColorScheme>;
 
 // Turns the bytes a terminal sends into input. A chunk can end partway through a sequence; the rest is kept for the
 // next chunk.

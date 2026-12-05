@@ -99,6 +99,7 @@ struct BrowserOptions {
     int window_width { 800 };
     int window_height { 600 };
     double device_pixel_ratio { 1.0 };
+    Optional<ByteString> terminal_control_socket {};
     NewWindow new_window { NewWindow::No };
     AllowPopups allow_popups { AllowPopups::No };
     DisableScripting disable_scripting { DisableScripting::No };

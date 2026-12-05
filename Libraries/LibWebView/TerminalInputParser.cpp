@@ -268,6 +268,14 @@ Optional<size_t> TerminalInputParser::parse_control_sequence(ReadonlyBytes bytes
         return consumed;
     }
 
+    // Mode 2031 color scheme report: CSI ? 997 ; <1=dark|2=light> n
+    if (parameters.starts_with("?997;"sv) && final_byte == 'n' && !has_intermediates) {
+        auto mode = parameters.substring_view("?997;"sv.length()).to_number<u32>();
+        if (mode == 1 || mode == 2)
+            inputs.append(TerminalColorScheme { .is_dark = *mode == 1 });
+        return consumed;
+    }
+
     // Replies to queries this parser has no use for, such as DECRQM and device attributes.
     if (has_intermediates || parameters.starts_with('?') || parameters.starts_with('>') || parameters.starts_with('='))
         return consumed;
@@ -280,6 +288,14 @@ Optional<size_t> TerminalInputParser::parse_control_sequence(ReadonlyBytes bytes
             auto width = fields[2].to_number<int>();
             if (height.has_value() && width.has_value())
                 inputs.append(TerminalPixelSizeReport { .size = { *width, *height } });
+        } else if (fields.size() == 5 && fields[0] == "48"sv) {
+            // Mode 2048 in-band size report: CSI 48 ; rows ; cols ; height_px ; width_px t
+            auto rows = fields[1].to_number<int>();
+            auto cols = fields[2].to_number<int>();
+            auto height = fields[3].to_number<int>();
+            auto width = fields[4].to_number<int>();
+            if (rows.has_value() && cols.has_value() && height.has_value() && width.has_value())
+                inputs.append(TerminalInBandSizeReport { .rows = *rows, .columns = *cols, .pixel_size = { *width, *height } });
         }
         return consumed;
     }
