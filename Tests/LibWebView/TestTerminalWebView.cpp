@@ -234,3 +234,78 @@ TEST_CASE(terminal_input_parser_ignores_invalid_mode_2031_and_2048)
     EXPECT_EQ(combined[1].get<WebView::TerminalInBandSizeReport>().rows, 30);
     EXPECT_EQ(combined[1].get<WebView::TerminalInBandSizeReport>().columns, 100);
 }
+
+TEST_CASE(accessibility_snapshot_preserves_option_ancestry)
+{
+    Vector<WebView::AccessibilityNodeData> nodes;
+
+    WebView::AccessibilityNodeData root;
+    root.id = 1;
+    root.role = Utf16FlyString::from_utf8("WebArea"sv);
+    root.child_ids = { 10, 20 };
+    nodes.append(move(root));
+
+    WebView::AccessibilityNodeData select1;
+    select1.id = 10;
+    select1.parent_id = 1;
+    select1.role = Utf16FlyString::from_utf8("combobox"sv);
+    select1.name = "First"_string;
+    select1.child_ids = { 11 };
+    nodes.append(move(select1));
+
+    WebView::AccessibilityNodeData opt1;
+    opt1.id = 11;
+    opt1.parent_id = 10;
+    opt1.role = Utf16FlyString::from_utf8("option"sv);
+    opt1.name = "Same"_string;
+    nodes.append(move(opt1));
+
+    WebView::AccessibilityNodeData select2;
+    select2.id = 20;
+    select2.parent_id = 1;
+    select2.role = Utf16FlyString::from_utf8("combobox"sv);
+    select2.name = "Second"_string;
+    select2.child_ids = { 21 };
+    nodes.append(move(select2));
+
+    WebView::AccessibilityNodeData optgroup;
+    optgroup.id = 21;
+    optgroup.parent_id = 20;
+    optgroup.role = Utf16FlyString::from_utf8("group"sv);
+    optgroup.child_ids = { 22 };
+    nodes.append(move(optgroup));
+
+    WebView::AccessibilityNodeData opt2;
+    opt2.id = 22;
+    opt2.parent_id = 21;
+    opt2.role = Utf16FlyString::from_utf8("option"sv);
+    opt2.name = "Same"_string;
+    nodes.append(move(opt2));
+
+    auto snap = WebView::TerminalAgentServer::build_accessibility_snapshot(nodes, true);
+    EXPECT_EQ(snap.refs.size(), 4u);
+    if (snap.refs.size() != 4u)
+        return;
+
+    // e1 = select1 (id 10), e2 = opt1 (id 11), e3 = select2 (id 20), e4 = opt2 (id 22)
+    EXPECT_EQ(snap.refs[1].node_id, 11);
+    EXPECT(snap.refs[1].ancestor_node_ids.contains_slow(10));
+    EXPECT(!snap.refs[1].ancestor_node_ids.contains_slow(20));
+
+    EXPECT_EQ(snap.refs[3].node_id, 22);
+    EXPECT(snap.refs[3].ancestor_node_ids.contains_slow(20));
+    EXPECT(snap.refs[3].ancestor_node_ids.contains_slow(21));
+    EXPECT(!snap.refs[3].ancestor_node_ids.contains_slow(10));
+}
+
+TEST_CASE(native_text_control_outer_html_detection)
+{
+    EXPECT(WebView::TerminalAgentServer::is_native_text_control_outer_html("<input type=\"text\" value=\"hi\">"sv));
+    EXPECT(WebView::TerminalAgentServer::is_native_text_control_outer_html("  <INPUT/>"sv));
+    EXPECT(WebView::TerminalAgentServer::is_native_text_control_outer_html("<textarea rows=\"4\">hello</textarea>"sv));
+    EXPECT(WebView::TerminalAgentServer::is_native_text_control_outer_html("<TEXTAREA>x</TEXTAREA>"sv));
+    EXPECT(!WebView::TerminalAgentServer::is_native_text_control_outer_html("<div contenteditable=\"true\" role=\"textbox\">hi</div>"sv));
+    EXPECT(!WebView::TerminalAgentServer::is_native_text_control_outer_html("<inputgroup><input></inputgroup>"sv));
+    EXPECT(!WebView::TerminalAgentServer::is_native_text_control_outer_html("<textarea-wrapper></textarea-wrapper>"sv));
+    EXPECT(!WebView::TerminalAgentServer::is_native_text_control_outer_html(""sv));
+}
