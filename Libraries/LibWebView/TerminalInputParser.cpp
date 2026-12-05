@@ -271,8 +271,8 @@ Optional<size_t> TerminalInputParser::parse_control_sequence(ReadonlyBytes bytes
     // Mode 2031 color scheme report: CSI ? 997 ; <1=dark|2=light> n
     if (parameters.starts_with("?997;"sv) && final_byte == 'n' && !has_intermediates) {
         auto mode = parameters.substring_view("?997;"sv.length()).to_number<u32>();
-        if (mode == 1 || mode == 2)
-            inputs.append(TerminalColorScheme { .is_dark = *mode == 1 });
+        if (mode == 1u || mode == 2u)
+            inputs.append(TerminalColorScheme { .is_dark = *mode == 1u });
         return consumed;
     }
 

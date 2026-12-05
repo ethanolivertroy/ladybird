@@ -17,8 +17,10 @@
 #include <LibCore/Forward.h>
 #include <LibGfx/Rect.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
 #include <LibWebCommon/WebView/AccessibilityNodeData.h>
+#include <LibWebCommon/WebView/Debugger.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/TerminalInputParser.h>
 
@@ -34,6 +36,7 @@ public:
     static NonnullOwnPtr<TerminalTabWebView> create(Core::AnonymousBuffer theme, Web::DevicePixelSize viewport_size, double device_pixel_ratio, Optional<CanonicalTraversable&> traversable = {});
 
     void set_device_pixel_ratio(double device_pixel_ratio) { m_device_pixel_ratio = device_pixel_ratio; }
+    using HeadlessWebView::viewport_size;
     Function<void(i32 bitmap_id, Gfx::IntRect damage_rect)> on_presented_backing_store;
 
 private:
@@ -87,6 +90,10 @@ public:
         size_t find_current_match { 0 };
         Optional<size_t> find_total_matches;
         Vector<Function<void(URL::URL const&)>> pending_load_waiters;
+        Vector<Function<void(EncodedAccessibilityTree const&)>> pending_a11y_tree_callbacks;
+        Vector<Function<void(String)>> pending_dom_html_callbacks;
+        Vector<Function<void(DebuggerValue const&)>> pending_js_eval_callbacks;
+        Function<void(StringView)> on_eval_error;
     };
 
     // Keeps the terminal for drawing, and sends what this process and every helper it starts would print there to a
@@ -127,6 +134,11 @@ public:
     void quit();
     void notify_session_state_changed();
     void force_full_redraw();
+
+    void request_accessibility_tree_for_tab(u64 tab_id, Function<void(EncodedAccessibilityTree const&)>);
+    void request_dom_node_html_for_tab(u64 tab_id, Web::UniqueNodeID node_id, bool inner, Function<void(String)>);
+    void evaluate_js_for_tab(u64 tab_id, String const& script, Function<void(DebuggerValue const&)> on_result, Function<void(StringView)> on_error);
+    void wait_for_load_for_tab(u64 tab_id, Function<void(URL::URL const&)>);
 
 private:
     struct PaneGeometry {
@@ -227,6 +239,7 @@ private:
 
     bool m_agent_controlled { false };
     ByteString m_agent_action_label;
+    Optional<Web::CSS::PreferredColorScheme> m_terminal_color_scheme;
     Optional<GrabbedElement> m_last_grabbed_element;
     OwnPtr<TerminalAgentServer> m_agent_server;
 };

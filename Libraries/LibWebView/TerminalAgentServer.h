@@ -17,17 +17,27 @@
 #include <LibCore/Socket.h>
 #include <LibCore/Timer.h>
 #include <LibWebView/Forward.h>
+#include <LibWebView/TerminalWebView.h>
 
 namespace WebView {
-
-class TerminalWebView;
 
 // Local Unix-domain JSON-RPC server embedded in TerminalWebView for AI agent co-browsing and automation.
 // Exposes accessibility snapshots (@eN refs), DOM/a11y click/fill/focus/hover/select, keyboard & mouse injection,
 // JS evaluation, screenshots, console logs, multi-tab control, find/zoom, and Ctrl+G element grab retrieval.
 class WEBVIEW_API TerminalAgentServer final {
+    AK_MAKE_NONCOPYABLE(TerminalAgentServer);
+
 public:
+    AK_ALLOC_WITH_KMALLOC;
+
     static constexpr StringView session_directory = "/tmp/ladybird-terminal"sv;
+
+    struct AccessibilitySnapshotResult {
+        ByteString tree;
+        Vector<TerminalWebView::AccessibilityRef> refs;
+    };
+
+    static AccessibilitySnapshotResult build_accessibility_snapshot(ReadonlySpan<AccessibilityNodeData> nodes, bool interactive_only = false, Optional<int> max_depth = {});
 
     static ErrorOr<NonnullOwnPtr<TerminalAgentServer>> create(TerminalWebView&, Optional<ByteString> socket_path = {});
     ~TerminalAgentServer();
@@ -40,6 +50,8 @@ public:
 
 private:
     struct ClientConnection {
+        AK_ALLOC_WITH_KMALLOC;
+
         u64 id { 0 };
         NonnullOwnPtr<Core::LocalSocket> socket;
         ByteBuffer read_buffer;
